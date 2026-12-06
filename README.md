@@ -114,6 +114,9 @@ months-old stories instead. The log warns when a query hits Google's
 
 ## Limits
 
+- Google News sometimes turns away GitHub's cloud servers. When it does, that
+  run stops asking Google and searches Bing News instead, which finds fewer
+  awards. The next run usually gets a different server.
 - The Defense Department's daily contract pages block automated readers, so
   the watcher links to them rather than reading them. Defense wins come from
   company announcements and SEC filings.

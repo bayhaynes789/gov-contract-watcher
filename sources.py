@@ -9,8 +9,10 @@ import datetime as dt
 import email.utils
 import hashlib
 import html
+import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -164,6 +166,7 @@ def fpds_signals(cfg: dict, index) -> list[dict]:
 # Defense awards, which small caps announce the same day.
 
 GNEWS = "https://news.google.com/rss/search"
+BING_NEWS = "https://www.bing.com/news/search"
 # Keep queries short: Google News ignores "when:1d" on long OR-chains and returns the most
 # relevant stories from the past few months instead, which crowds out new awards.
 DEFAULT_NEWS_QUERIES = [
@@ -243,34 +246,82 @@ def _headline_parts(title: str):
     return t, tickers, names
 
 
-def news_signals(cfg: dict, index) -> list[dict]:
-    queries = cfg.get("news_queries") or DEFAULT_NEWS_QUERIES
-    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=cfg["news_max_age_hours"])
-    items, seen_titles, stale = [], set(), []
+def _rss(url: str):
+    return ET.fromstring(http(url, headers={"Accept": "application/rss+xml"}, raw=True, timeout=45, retries=1))
+
+
+def _google_news(queries: list[str]):
+    """(items, refused). Google turns away some cloud servers; when it does, stop for this run."""
+    items, capped = [], []
     for i, q in enumerate(queries):
         if i:
             time.sleep(1)   # be polite: one query a second
         url = GNEWS + "?" + urllib.parse.urlencode({"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"})
         try:
-            root = ET.fromstring(http(url, headers={"Accept": "application/rss+xml"}, raw=True, timeout=45))
-        except Exception as e:  # noqa: BLE001
-            log(f"News query failed: {e}")
+            found = list(_rss(url).iter("item"))
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503):
+                log(f"Google News refused this server ({e.code}); no more Google queries this run")
+                return items, True
+            log(f"Google News query failed: {e}")
             continue
-        found = list(root.iter("item"))
+        except Exception as e:  # noqa: BLE001
+            log(f"Google News query failed: {e}")
+            continue
         if len(found) >= 100:
-            stale.append(q)
-        for it in found:
-            title = html.unescape(it.findtext("title") or "")
-            if title in seen_titles:
-                continue
+            capped.append(q)
+        items += [(it.findtext("title"), it.findtext("pubDate"), it.findtext("link"), it.findtext("source"))
+                  for it in found]
+    if capped:
+        log(f"News: {len(capped)} queries hit Google's 100-result cap and may miss stories; split them up: {capped}")
+    return items, False
+
+
+def _bing_news(queries: list[str]):
+    """Backup for runs Google turns away. Bing's "past 24 hours" filter stands in for when:1d."""
+    items = []
+    for i, q in enumerate(queries):
+        if i:
+            time.sleep(1)
+        q = re.sub(r"\s*when:\w+", "", q)
+        url = BING_NEWS + "?" + urllib.parse.urlencode({"q": q, "format": "rss", "qft": 'interval="7"'})
+        try:
+            root = _rss(url)
+        except urllib.error.HTTPError as e:
+            log(f"Bing News query failed: {e}")
+            if e.code in (429, 503):
+                break
+            continue
+        except Exception as e:  # noqa: BLE001
+            log(f"Bing News query failed: {e}")
+            continue
+        for it in root.iter("item"):
+            link = it.findtext("link") or ""
+            real = urllib.parse.parse_qs(urllib.parse.urlparse(link).query).get("url", [link])[0]
+            outlet = next((el.text for el in it if el.tag.endswith("}Source")), None)
+            items.append((it.findtext("title"), it.findtext("pubDate"), real, outlet))
+    return items
+
+
+def news_signals(cfg: dict, index) -> list[dict]:
+    queries = cfg.get("news_queries") or DEFAULT_NEWS_QUERIES
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=cfg["news_max_age_hours"])
+    raw, refused = _google_news(queries)
+    provider = "Google News"
+    if refused or os.getenv("NEWS_FORCE_BING"):
+        provider = "Google + Bing News" if raw else "Bing News"
+        raw += _bing_news(queries)
+    items, seen_titles = [], set()
+    for title, pub, link, outlet in raw:
+        title = html.unescape(title or "")
+        if title and title not in seen_titles:
             seen_titles.add(title)
-            items.append(it)
+            items.append((title, pub, link, outlet))
 
     signals, by_key = [], {}
-    for it in items:
-        title = html.unescape(it.findtext("title") or "")
+    for title, pub, link, outlet in items:
         try:
-            published = email.utils.parsedate_to_datetime(it.findtext("pubDate") or "")
+            published = email.utils.parsedate_to_datetime(pub or "")
         except (TypeError, ValueError):
             continue
         if published < cutoff:
@@ -283,7 +334,7 @@ def news_signals(cfg: dict, index) -> list[dict]:
             continue
         if FOREIGN_RE.search(headline) and not US_RE.search(headline):
             continue
-        outlet = it.findtext("source") or "news"
+        outlet = outlet or "news"
         if not GOV_HINT_RE.search(headline) and not any(o in outlet.lower() for o in GOV_OUTLETS):
             continue
         hit = None
@@ -310,7 +361,7 @@ def news_signals(cfg: dict, index) -> list[dict]:
                       amount=amount, amount_note="from headline" if amount else "amount not in headline",
                       agency=", ".join(agencies[:2]), description=headline,
                       date=published.astimezone().strftime("%Y-%m-%d %H:%M"),
-                      url=it.findtext("link") or "")
+                      url=link or "")
         if key not in by_key:  # same story from several outlets: keep the earliest, pool the details
             by_key[key] = sig
             signals.append(sig)
@@ -323,10 +374,7 @@ def news_signals(cfg: dict, index) -> list[dict]:
             first.update(tier=sig["tier"], matched_name=sig["matched_name"])
         if sig["date"] < first["date"]:
             first.update(date=sig["date"], url=sig["url"], source=sig["source"], description=sig["description"])
-    if stale:
-        log(f"News: {len(stale)} queries hit Google's 100-result cap and may miss stories; "
-            f"split them up: {stale}")
-    log(f"News: {len(items)} headlines checked, {len(signals)} contract wins by public companies")
+    log(f"News ({provider}): {len(items)} headlines checked, {len(signals)} contract wins by public companies")
     return signals
 
 
