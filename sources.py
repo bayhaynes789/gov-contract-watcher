@@ -1,0 +1,444 @@
+"""Where contract awards come from. Each source returns a list of signals:
+
+{key, source, kind, company (SEC record), tier, matched_name, amount, amount_note,
+ agency, description, date, url}
+"""
+from __future__ import annotations
+
+import datetime as dt
+import email.utils
+import hashlib
+import html
+import re
+import urllib.parse
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+
+from core import JsonCache, http, log, normalize, parse_amount, sec_headers
+
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def _signal(key, source, kind, hit, **kw) -> dict:
+    tier, company, matched_name = hit
+    return {"key": key, "source": source, "kind": kind, "company": company, "tier": tier,
+            "matched_name": matched_name, **kw}
+
+
+# ------------------------------------------------------------------------- FPDS
+# FPDS is the government's contract reporting system; USAspending copies from it.
+# Agencies report within ~3 business days and most civilian awards show up the
+# same day. Most Defense awards are held back ~90 days.
+
+FPDS_FEED = "https://www.fpds.gov/ezsearch/FEEDS/ATOM"
+FPDS_MAX_PAGES = 80
+
+
+def _fpds_page(query: str, start: int):
+    url = FPDS_FEED + "?" + urllib.parse.urlencode({"FEEDNAME": "PUBLIC", "q": query, "start": start})
+    return ET.fromstring(http(url, headers={"Accept": "application/atom+xml"}, timeout=120, raw=True))
+
+
+def _fpds_entries(query: str) -> list:
+    root = _fpds_page(query, 0)
+    entries = root.findall(ATOM + "entry")
+    last = 0
+    for link in root.findall(ATOM + "link"):
+        if link.get("rel") == "last":
+            m = re.search(r"start=(\d+)", link.get("href", ""))
+            last = int(m.group(1)) if m else 0
+    starts = list(range(10, min(last, FPDS_MAX_PAGES * 10) + 1, 10))
+    if starts:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for page in pool.map(lambda s: _fpds_page(query, s), starts):
+                entries.extend(page.findall(ATOM + "entry"))
+    return entries
+
+
+def _flatten(content) -> dict:
+    """First occurrence of every element in an FPDS record, keyed by local name."""
+    out = {}
+    for el in content.iter():
+        local = el.tag.split("}")[-1]
+        if "_type" not in out and local in ("award", "IDV", "OtherTransactionAward", "OtherTransactionIDV"):
+            out["_type"] = local
+        if local not in out:
+            out[local] = ((el.text or "").strip(), dict(el.attrib))
+    return out
+
+
+def _num(s: str) -> float:
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fpds_signals(cfg: dict, index) -> list[dict]:
+    today = dt.date.today()
+    d0 = (today - dt.timedelta(days=cfg["fpds_lookback_days"])).strftime("%Y/%m/%d")
+    d1 = (today + dt.timedelta(days=1)).strftime("%Y/%m/%d")
+    queries = [f"LAST_MOD_DATE:[{d0},{d1}] MODIFICATION_NUMBER:0 "
+               f"ULTIMATE_CONTRACT_VALUE:[{int(cfg['min_award_usd'])},]"]
+    if cfg["fpds_include_modifications"]:
+        queries.append(f"LAST_MOD_DATE:[{d0},{d1}] OBLIGATED_AMOUNT:[{int(cfg['fpds_modification_min_usd'])},]")
+    oldest_signed = (today - dt.timedelta(days=cfg["fpds_max_signed_age_days"])).isoformat()
+
+    seen, signals, total = set(), [], 0
+    for q in queries:
+        for entry in _fpds_entries(q):
+            content = entry.find(ATOM + "content")
+            if content is None:
+                continue
+            total += 1
+            f = _flatten(content)
+
+            def g(k):
+                return f.get(k, ("", {}))[0]
+
+            def attr(k, a):
+                return f.get(k, ("", {}))[1].get(a, "")
+
+            mod = g("modNumber") or "0"
+            key = f"fpds:{g('agencyID')}:{g('PIID')}:{mod}"
+            if key in seen:
+                continue
+            seen.add(key)
+            signed = g("signedDate")[:10]
+            if signed and signed < oldest_signed:
+                continue
+
+            names = [g("vendorName"), g("ultimateParentUEIName"), g("UEILegalBusinessName")]
+            hit = index.match([n for n in names if n])
+            if not hit:
+                continue
+
+            obligated = _num(g("obligatedAmount"))
+            potential = _num(g("baseAndAllOptionsValue"))
+            is_new = mod.strip("0") == ""
+            if is_new:
+                multiple = "MULTIPLE" in (attr("multipleOrSingleAwardIDC", "description") or "").upper()
+                if f.get("_type") == "IDV" and multiple:
+                    amount, note = obligated, f"multiple-award vehicle, shared ceiling {potential:,.0f}"
+                    kind = "New contract vehicle (multiple-award)"
+                else:
+                    amount = max(potential, obligated)
+                    note = "potential value incl. options" if potential > obligated else "obligated"
+                    kind = "New contract vehicle" if f.get("_type") == "IDV" else "New award"
+            else:
+                amount = obligated
+                note = "obligated on this modification"
+                reason = attr("reasonForModification", "description").title()
+                kind = f"Modification ({reason})" if reason else "Modification"
+                if amount < cfg["fpds_modification_min_usd"]:
+                    continue
+
+            dept = attr("contractingOfficeAgencyID", "departmentName").title()
+            sub = attr("contractingOfficeAgencyID", "name").title()
+            link = entry.find(ATOM + "link")
+            signals.append(_signal(
+                key, "FPDS", kind, hit,
+                amount=amount, amount_note=note,
+                agency=" / ".join(dict.fromkeys(x for x in (dept, sub) if x)),
+                description=g("descriptionOfContractRequirement"),
+                date=signed, recipient=g("vendorName"),
+                url=link.get("href") if link is not None else "https://www.fpds.gov",
+            ))
+    log(f"FPDS: {total} contract actions checked, {len(signals)} to public companies")
+    return signals
+
+
+# ------------------------------------------------------------------------- News
+# Google News indexes company press releases (GlobeNewswire, PR Newswire, Business
+# Wire, Accesswire) and trade press within minutes. This is the fastest source for
+# Defense awards, which small caps announce the same day.
+
+GNEWS = "https://news.google.com/rss/search"
+DEFAULT_NEWS_QUERIES = [
+    '(awarded OR wins OR secures OR receives OR lands OR selected) contract (Army OR Navy OR "Air Force" '
+    'OR "Space Force" OR "Marine Corps" OR Pentagon OR "Department of War" OR "Department of Defense" '
+    'OR DARPA OR "Missile Defense") when:1d',
+    '(awarded OR wins OR secures OR receives OR lands OR selected) contract (NASA OR "Homeland Security" '
+    'OR "Department of Energy" OR "Veterans Affairs" OR BARDA OR HHS OR FAA OR GSA OR "Department of" '
+    'OR federal) when:1d',
+    '("task order" OR IDIQ OR "prime contract" OR "government contract" OR "federal contract") '
+    '(awarded OR wins OR secures OR receives) (Nasdaq OR NYSE) when:1d',
+]
+
+AWARD_WORDS = r"(?:awarded|awards|wins|won|secures|secured|receives|received|lands|landed|selected|nabs|books|captures|snags|clinches|bags|tapped|announces|gets|inks)"
+AWARD_RE = re.compile(rf"\b{AWARD_WORDS}\b", re.I)
+CONTRACT_RE = re.compile(r"\b(contracts?|task orders?|delivery orders?|IDIQ|BPA|order|agreement|award)\b", re.I)
+LEAD_RE = re.compile(rf"^(?P<co>.+?)\s+(?:stock\s+|shares\s+)?(?:has been |have been |was |is |were )?{AWARD_WORDS}\b", re.I)
+AWARDEE_RE = re.compile(r"\b(?:awards|taps|picks|selects|chooses|hands|gives)\s+(?:\$[\d.,]+\s*\w*\s+(?:\w+\s+){0,3}?to\s+)?"
+                        r"(?P<co>[A-Z][\w&.\-]*(?:\s+[A-Z][\w&.\-]*){0,4})")
+TICKER_RE = re.compile(r"\b(?:NASDAQ|NYSE(?:\s+American|\s+MKT|\s+Arca)?|NYSEAMERICAN|OTCQX|OTCQB|OTC|CBOE)"
+                       r"\s*:\s*\$?([A-Z][A-Z.\-]{0,5})\b", re.I)
+FOREIGN_RE = re.compile(r"\b(Royal|Canadian|Australian|British|UK|Ministry|Indian|NATO|European|German|"
+                        r"Japanese|Korean|Taiwan|Israeli|Polish|Ukrainian|Saudi|Emirati)\b")
+US_RE = re.compile(r"\b(U\.?S\.?|American|Pentagon|federal|Department of)\b")
+AGENCY_WORDS = [
+    ("Space Force", "Space Force"), ("Air Force", "Air Force"), ("Marine Corps", "Marine Corps"),
+    ("Navy", "Navy"), ("Army", "Army"), ("Coast Guard", "Coast Guard"), ("DARPA", "DARPA"),
+    ("Missile Defense", "Missile Defense Agency"), ("Space Development Agency", "Space Development Agency"),
+    ("Pentagon", "Defense Dept"), ("Department of War", "Defense Dept"), ("Department of Defense", "Defense Dept"),
+    ("NASA", "NASA"), ("Homeland Security", "DHS"), ("DHS", "DHS"), ("Veterans Affairs", "VA"),
+    ("Department of Energy", "Energy Dept"), ("BARDA", "HHS / BARDA"), ("HHS", "HHS"), ("NIH", "NIH"),
+    ("FAA", "FAA"), ("GSA", "GSA"), ("Customs and Border", "CBP"), ("State Department", "State Dept"),
+]
+
+
+def _headline_parts(title: str):
+    """Split a Google News title into (headline, explicit tickers, candidate company names)."""
+    t = re.sub(r"\s+-\s+[^-]+$", "", title).strip()   # drop " - Outlet"
+    if " | " in t:
+        t = t.split(" | ")[-1].strip()
+    tickers = [m.group(1).upper().rstrip(".") for m in TICKER_RE.finditer(t)]
+    bare = re.sub(r"\(\s*\)", "", TICKER_RE.sub("", t))
+    names = []
+    m = LEAD_RE.match(bare)
+    if m:
+        co = re.sub(r"\b(stock|shares)$", "", m.group("co").strip(" ,:;'\"‘’“”"), flags=re.I).strip()
+        names.append(co)
+        for part in re.split(r"[’']s\s+", co):
+            if part and part != co:
+                names.append(part)
+    m = AWARDEE_RE.search(bare)
+    if m:
+        names.append(m.group("co"))
+    return t, tickers, names
+
+
+def news_signals(cfg: dict, index) -> list[dict]:
+    queries = cfg.get("news_queries") or DEFAULT_NEWS_QUERIES
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=cfg["news_max_age_hours"])
+    items, seen_titles = [], set()
+    for q in queries:
+        url = GNEWS + "?" + urllib.parse.urlencode({"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"})
+        try:
+            root = ET.fromstring(http(url, headers={"Accept": "application/rss+xml"}, raw=True, timeout=45))
+        except Exception as e:  # noqa: BLE001
+            log(f"News query failed: {e}")
+            continue
+        for it in root.iter("item"):
+            title = html.unescape(it.findtext("title") or "")
+            if title in seen_titles:
+                continue
+            seen_titles.add(title)
+            items.append(it)
+
+    signals, by_key = [], {}
+    for it in items:
+        title = html.unescape(it.findtext("title") or "")
+        try:
+            published = email.utils.parsedate_to_datetime(it.findtext("pubDate") or "")
+        except (TypeError, ValueError):
+            continue
+        if published < cutoff:
+            continue
+        headline, tickers, names = _headline_parts(title)
+        amount = parse_amount(headline)
+        if not AWARD_RE.search(headline):
+            continue
+        if not (CONTRACT_RE.search(headline) or (amount and re.search(r"\bawards?\b", headline, re.I))):
+            continue
+        if FOREIGN_RE.search(headline) and not US_RE.search(headline):
+            continue
+        hit = None
+        for tk in tickers:
+            rec = index.by_ticker.get(tk)
+            if rec:
+                hit = (0, rec, f"{tk} (ticker in headline)")
+                break
+        if not hit:
+            hit = index.match(names, loose=True)
+        if not hit:
+            continue
+        ticker = hit[1]["ticker"]
+        if amount:
+            key = f"news:{ticker}:{amount:.2g}"
+        else:
+            words = " ".join(normalize(headline).split()[:8])
+            key = f"news:{ticker}:{hashlib.sha1(words.encode()).hexdigest()[:10]}"
+        agencies = []
+        for word, label in AGENCY_WORDS:
+            if re.search(rf"\b{re.escape(word)}\b", headline) and label not in agencies:
+                agencies.append(label)
+        outlet = it.findtext("source") or "news"
+        sig = _signal(key, f"News: {outlet}", "Press release / news", hit,
+                      amount=amount, amount_note="from headline" if amount else "amount not in headline",
+                      agency=", ".join(agencies[:2]), description=headline,
+                      date=published.astimezone().strftime("%Y-%m-%d %H:%M"),
+                      url=it.findtext("link") or "")
+        if key not in by_key:  # same story from several outlets: keep the earliest
+            by_key[key] = sig
+            signals.append(sig)
+        elif sig["date"] < by_key[key]["date"]:
+            by_key[key].update(date=sig["date"], url=sig["url"], source=sig["source"])
+    log(f"News: {len(items)} headlines checked, {len(signals)} contract wins by public companies")
+    return signals
+
+
+# --------------------------------------------------------------------- SEC 8-K
+# Small caps often file an 8-K the same day they win a material contract.
+
+EFTS = "https://efts.sec.gov/LATEST/search-index"
+GOV_RE = re.compile(
+    r"\b(U\.S\. (?:Army|Navy|Air Force|Space Force|Marine Corps|Coast Guard|Department|Government)|"
+    r"Department of (?:Defense|War|Homeland Security|Energy|Veterans Affairs|Health and Human Services|"
+    r"the (?:Army|Navy|Air Force|Interior|Treasury))|Pentagon|NASA|DARPA|BARDA|Defense Logistics Agency|"
+    r"Missile Defense Agency|Space Development Agency|federal government|United States Government|"
+    r"General Services Administration|Defense Health Agency)\b", re.I)
+
+
+AWARDED_RE = re.compile(r"\b(awarded|won|secured|selected|received an? (?:[\w$.,-]+ ){0,4}?(?:contract|award|order))\b", re.I)
+CONTRACTISH_RE = re.compile(r"\b(contracts?|task orders?|delivery orders?|IDIQ|award)\b", re.I)
+BOILERPLATE_RE = re.compile(r"forward-looking|\brisks?\b|\bcould\b|\bmay not\b|uncertaint|no assurance|\bmeans\b", re.I)
+
+
+def _html_text(raw: bytes) -> str:
+    s = raw.decode("utf-8", errors="ignore")
+    s = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", s)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", html.unescape(s))
+
+
+def sec_signals(cfg: dict, index) -> list[dict]:
+    today = dt.date.today()
+    params = {"q": '"awarded" "contract"', "forms": "8-K,6-K", "dateRange": "custom",
+              "startdt": (today - dt.timedelta(days=cfg["sec_lookback_days"])).isoformat(), "enddt": today.isoformat()}
+    data = http(EFTS + "?" + urllib.parse.urlencode(params), headers=sec_headers(), timeout=60)
+    filings = {}
+    for h in data.get("hits", {}).get("hits", []):
+        adsh, _, fname = h["_id"].partition(":")
+        filings.setdefault(adsh, (h["_source"], fname))
+
+    doc_cache = JsonCache("sec_docs.json", max_age_days=3)
+    signals = []
+    for adsh, (src, fname) in filings.items():
+        items = set(src.get("items") or [])
+        form = src.get("form") or ""
+        if items & {"2.02", "2.03"}:  # earnings releases and loan agreements, not contract wins
+            continue
+        if form.startswith("8-K") and not items & {"1.01", "7.01", "8.01"}:
+            continue
+        cik = int((src.get("ciks") or ["0"])[0])
+        company = index.by_cik.get(cik)
+        if not company:
+            continue
+        url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{adsh.replace('-', '')}/{fname}"
+        sentence = doc_cache.value(url)
+        if sentence is None:
+            try:
+                text = _html_text(http(url, headers=sec_headers(), raw=True, timeout=60))
+            except Exception as e:  # noqa: BLE001
+                log(f"  SEC document fetch failed: {e}")
+                continue
+            sentence = ""
+            for sent in re.split(r"(?<=[.!?])(?<!U\.S\.)\s+(?=[A-Z\"“])", text):
+                if (AWARDED_RE.search(sent) and CONTRACTISH_RE.search(sent) and GOV_RE.search(sent)
+                        and parse_amount(sent) and not BOILERPLATE_RE.search(sent)):
+                    sentence = sent.strip()[:400]
+                    break
+            doc_cache.put(url, sentence)
+        if not sentence:
+            continue
+        signals.append(_signal(
+            f"sec:{adsh}", "SEC filing", f"{form} (items {', '.join(sorted(items)) or 'n/a'})",
+            (0, company, f"{company['name']} (filer)"),
+            amount=parse_amount(sentence), amount_note="from filing text",
+            agency=(GOV_RE.search(sentence).group(0) if GOV_RE.search(sentence) else ""),
+            description=sentence, date=src.get("file_date"), url=url))
+    doc_cache.save()
+    log(f"SEC: {len(filings)} filings mention awarded contracts, {len(signals)} name a U.S. agency")
+    return signals
+
+
+# ------------------------------------------------------------------ USAspending
+# Authoritative but slow (civilian ~3-5 days, Defense ~90 days). Optional backfill.
+
+USASPENDING = "https://api.usaspending.gov/api/v2"
+
+
+def _recipient_names(recipient_id, cache: JsonCache) -> list[str]:
+    if not recipient_id:
+        return []
+    hit = cache.get(recipient_id)
+    if hit:
+        return hit["v"]
+    try:
+        prof = http(f"{USASPENDING}/recipient/{recipient_id}/", timeout=45, retries=2)
+    except Exception:  # noqa: BLE001
+        return []
+    names = [p.get("parent_name") for p in prof.get("parents") or []]
+    names += [prof.get("parent_name")] + list(prof.get("alternate_names") or [])
+    out = list(dict.fromkeys(n for n in names if n))
+    cache.put(recipient_id, out)
+    return out
+
+
+def usaspending_signals(cfg: dict, index) -> list[dict]:
+    today = dt.date.today()
+    start = today - dt.timedelta(days=cfg["usaspending_lookback_days"])
+    fields = ["Award ID", "Recipient Name", "Award Amount", "Base Obligation Date", "Awarding Agency",
+              "Awarding Sub Agency", "Description", "recipient_id", "generated_internal_id", "Contract Award Type"]
+    awards, page = [], 1
+    while page <= 50:
+        data = http(f"{USASPENDING}/search/spending_by_award/", {
+            "filters": {"award_type_codes": ["A", "B", "C", "D"],
+                        "time_period": [{"start_date": start.isoformat(), "end_date": today.isoformat(),
+                                         "date_type": "new_awards_only"}],
+                        "award_amounts": [{"lower_bound": cfg["min_award_usd"]}]},
+            "fields": fields, "sort": "Award Amount", "order": "desc", "limit": 100, "page": page})
+        awards += data.get("results", [])
+        if not data.get("page_metadata", {}).get("hasNext"):
+            break
+        page += 1
+
+    rcache = JsonCache("recipients.json", max_age_days=30)
+    todo = [a for a in awards if (index.match([a.get("Recipient Name") or ""]) or (9,))[0] > 0]
+    ids = sorted({a["recipient_id"] for a in todo if a.get("recipient_id") and not rcache.get(a["recipient_id"])})
+    if ids:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda rid: _recipient_names(rid, rcache), ids))
+    rcache.save()
+
+    signals = []
+    for a in awards:
+        names = [a.get("Recipient Name") or ""] + _recipient_names(a.get("recipient_id"), rcache)
+        hit = index.match(names)
+        if not hit:
+            continue
+        signals.append(_signal(
+            f"usaspending:{a.get('generated_internal_id')}", "USAspending", a.get("Contract Award Type") or "New award",
+            hit, amount=float(a.get("Award Amount") or 0), amount_note="obligated",
+            agency=f"{a.get('Awarding Agency')} / {a.get('Awarding Sub Agency')}",
+            description=(a.get("Description") or "").strip(), date=a.get("Base Obligation Date"),
+            url=f"https://www.usaspending.gov/award/{a.get('generated_internal_id')}"))
+    log(f"USAspending: {len(awards)} new awards checked, {len(signals)} to public companies")
+    return signals
+
+
+# ------------------------------------------------------------ DoD daily list link
+
+DOD_RSS = "https://www.war.gov/DesktopModules/ArticleCS/RSS.ashx?ContentType=400&Site=945&max=3"
+
+
+def dod_daily_link() -> list[tuple[str, str]]:
+    """Link to today's Defense Department contract list (published ~5pm ET), if it's out."""
+    try:
+        root = ET.fromstring(http(DOD_RSS, raw=True, headers={"Accept": "application/rss+xml"}, timeout=30))
+        item = root.find("channel/item")
+        published = email.utils.parsedate_to_datetime(item.findtext("pubDate"))
+        if dt.datetime.now(dt.timezone.utc) - published < dt.timedelta(hours=30):
+            return [(f"Defense Dept. {item.findtext('title').strip()}", item.findtext("link").strip())]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
+SOURCES = {
+    "fpds": fpds_signals,
+    "news": news_signals,
+    "sec": sec_signals,
+    "usaspending": usaspending_signals,
+}

@@ -1,0 +1,44 @@
+name: Gov contract watcher
+on:
+  # Times are UTC. Fits the free 2,000 Actions minutes/month for private repos (~1,400 used).
+  schedule:
+    - cron: "*/15 11-23 * * 1-5"    # every 15 min, weekdays 6am-8pm ET (7am-9pm during daylight time)
+    - cron: "0 0-10/2 * * *"        # every 2 hours overnight
+    - cron: "0 12-22/2 * * 0,6"     # every 2 hours on weekend days
+  workflow_dispatch: {}
+permissions:
+  contents: write            # to save state/seen.json so you aren't alerted twice
+concurrency:
+  group: watcher
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/cache@v4
+        with:
+          path: cache
+          key: watcher-cache-${{ github.run_id }}
+          restore-keys: watcher-cache-
+      - name: Check for new awards
+        env:
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+        run: python watch.py
+      - name: Save alert history
+        run: |
+          git config user.name "contract-watcher"
+          git config user.email "contract-watcher@users.noreply.github.com"
+          git add state/seen.json 2>/dev/null || exit 0
+          git diff --cached --quiet || (git commit -m "Update alert history" && git push)

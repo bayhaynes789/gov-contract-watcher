@@ -1,0 +1,16 @@
+{
+  "_help": "Dollar amounts are in USD. See README.md for what each setting does.",
+  "sources": ["fpds", "news", "sec"],
+  "min_award_usd": 1000000,
+  "small_cap_max_usd": 2000000000,
+  "hot_pct_of_market_cap": 2.0,
+  "hot_pct_of_revenue": 5.0,
+  "include_larger_companies": true,
+  "larger_company_min_award_usd": 250000000,
+  "include_otc": true,
+  "fpds_lookback_days": 2,
+  "fpds_include_modifications": true,
+  "fpds_modification_min_usd": 10000000,
+  "news_max_age_hours": 36,
+  "subject_prefix": "[Gov Contracts]"
+}
