@@ -22,16 +22,25 @@ awards of $7.5M or more) once it's posted.
 
 Each award is matched to an SEC-listed company and sized against that company:
 
-- **Priority:** the company is small (market cap under $2B, or revenue under
-  $1B when no price is available), and the award is at least 2% of market cap
-  or 5% of annual revenue.
-- **Other small-company wins**
+- **Priority:** the award is material to the company: at least 2% of market cap
+  or 5% of annual revenue. Companies over $10B need 10% of market cap, because
+  the big primes win billion-dollar awards every month. When the contract
+  length is stated ("10-year", "through 2031"), the value is spread per year
+  first. Rows are ordered by share of the company, so small caps rise to the
+  top. Example: Amentum's $5.24B Air Force task order on Nov 30, 2026 (about
+  83% of its market cap) would have been the top alert by about 5:30pm ET,
+  before the stock opened 13% higher on Dec 1.
+- **Other small-company wins:** market cap under $2B, not material.
 - **Unknown size:** a public company with no price or revenue on file.
-- **Larger companies:** only awards of $250M or more.
+- **Shared contract vehicles:** a small company named on a multiple-award
+  vehicle. The headline value is a ceiling shared with other companies, so it
+  isn't counted as material.
+- **Larger companies:** awards of $250M or more that aren't material.
 
 Every row shows the dollar value, % of market cap, % of revenue, the agency,
-the source and a link. Matches are by company name. Rows marked "check match"
-are educated guesses.
+the source and a link. Values marked "ceiling" (IDIQ, "up to") are maximums,
+and actual orders may total less. Matches are by company name. Rows marked
+"check match" are educated guesses.
 
 ## Run it
 
@@ -88,6 +97,7 @@ Edit `config.json`:
 | `small_cap_max_usd` | 2B | Market-cap line for "small" |
 | `small_company_max_revenue_usd` | 1B | Revenue line used when there's no price |
 | `hot_pct_of_market_cap` / `hot_pct_of_revenue` | 2 / 5 | What counts as material |
+| `large_cap_min_usd` / `large_cap_hot_pct_of_market_cap` | 10B / 10 | Higher bar for big companies |
 | `larger_company_min_award_usd` | 250M | Show larger companies only above this |
 | `include_larger_companies` | true | Set false to see small companies only |
 | `include_otc` | true | Include OTC-traded companies |
@@ -96,6 +106,11 @@ Edit `config.json`:
 
 If a subsidiary's name doesn't look like its parent's, add it to
 `aliases.json`, for example `"ELECTRIC BOAT": "GD"`.
+
+To add news searches, set `news_queries` to a list. Keep each query short:
+Google News ignores the `when:1d` time limit on long queries and returns
+months-old stories instead. The log warns when a query hits Google's
+100-result cap.
 
 ## Limits
 

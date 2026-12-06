@@ -10,11 +10,12 @@ import email.utils
 import hashlib
 import html
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
-from core import JsonCache, http, log, normalize, parse_amount, sec_headers
+from core import JsonCache, contract_terms, http, log, normalize, parse_amount, sec_headers
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 
@@ -116,6 +117,7 @@ def fpds_signals(cfg: dict, index) -> list[dict]:
             obligated = _num(g("obligatedAmount"))
             potential = _num(g("baseAndAllOptionsValue"))
             is_new = mod.strip("0") == ""
+            years, ceiling = None, False
             if is_new:
                 multiple = "MULTIPLE" in (attr("multipleOrSingleAwardIDC", "description") or "").upper()
                 if f.get("_type") == "IDV" and multiple:
@@ -125,6 +127,13 @@ def fpds_signals(cfg: dict, index) -> list[dict]:
                     amount = max(potential, obligated)
                     note = "potential value incl. options" if potential > obligated else "obligated"
                     kind = "New contract vehicle" if f.get("_type") == "IDV" else "New award"
+                    ceiling = potential > obligated
+                    end = (g("ultimateCompletionDate") or g("lastDateToOrder") or g("currentCompletionDate"))[:10]
+                    start = (g("effectiveDate") or g("signedDate"))[:10]
+                    try:
+                        years = (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days / 365.25
+                    except ValueError:
+                        years = None
             else:
                 amount = obligated
                 note = "obligated on this modification"
@@ -138,7 +147,8 @@ def fpds_signals(cfg: dict, index) -> list[dict]:
             link = entry.find(ATOM + "link")
             signals.append(_signal(
                 key, "FPDS", kind, hit,
-                amount=amount, amount_note=note,
+                amount=amount, amount_note=note, years=round(years, 1) if years else None,
+                ceiling=ceiling, shared=False,
                 agency=" / ".join(dict.fromkeys(x for x in (dept, sub) if x)),
                 description=g("descriptionOfContractRequirement"),
                 date=signed, recipient=g("vendorName"),
@@ -154,15 +164,23 @@ def fpds_signals(cfg: dict, index) -> list[dict]:
 # Defense awards, which small caps announce the same day.
 
 GNEWS = "https://news.google.com/rss/search"
+# Keep queries short: Google News ignores "when:1d" on long OR-chains and returns the most
+# relevant stories from the past few months instead, which crowds out new awards.
 DEFAULT_NEWS_QUERIES = [
-    '(awarded OR wins OR secures OR receives OR lands OR selected) contract (Army OR Navy OR "Air Force" '
-    'OR "Space Force" OR "Marine Corps" OR Pentagon OR "Department of War" OR "Department of Defense" '
-    'OR DARPA OR "Missile Defense") when:1d',
-    '(awarded OR wins OR secures OR receives OR lands OR selected) contract (NASA OR "Homeland Security" '
-    'OR "Department of Energy" OR "Veterans Affairs" OR BARDA OR HHS OR FAA OR GSA OR "Department of" '
-    'OR federal) when:1d',
-    '("task order" OR IDIQ OR "prime contract" OR "government contract" OR "federal contract") '
-    '(awarded OR wins OR secures OR receives) (Nasdaq OR NYSE) when:1d',
+    'awarded contract Army when:1d',
+    'awarded contract Navy when:1d',
+    'awarded contract "Air Force" when:1d',
+    'contract "Space Force" when:1d',
+    'awarded contract Pentagon when:1d',
+    'awarded "Department of War" contract when:1d',
+    'awarded contract (NASA OR "Homeland Security" OR "Veterans Affairs") when:1d',
+    'awarded contract (DARPA OR "Missile Defense" OR "Department of Energy" OR BARDA) when:1d',
+    '("task order" OR IDIQ) awarded when:1d',
+    'contract award billion when:1d',
+    'wins contract when:1d',
+    'secures contract when:1d',
+    'lands contract when:1d',
+    'awarded contract when:1d',
 ]
 
 AWARD_WORDS = r"(?:awarded|awards|wins|won|secures|secured|receives|received|lands|landed|selected|nabs|books|captures|snags|clinches|bags|tapped|announces|gets|inks)"
@@ -171,10 +189,24 @@ CONTRACT_RE = re.compile(r"\b(contracts?|task orders?|delivery orders?|IDIQ|BPA|
 LEAD_RE = re.compile(rf"^(?P<co>.+?)\s+(?:stock\s+|shares\s+)?(?:has been |have been |was |is |were )?{AWARD_WORDS}\b", re.I)
 AWARDEE_RE = re.compile(r"\b(?:awards|taps|picks|selects|chooses|hands|gives)\s+(?:\$[\d.,]+\s*\w*\s+(?:\w+\s+){0,3}?to\s+)?"
                         r"(?P<co>[A-Z][\w&.\-]*(?:\s+[A-Z][\w&.\-]*){0,4})")
+PAREN_TICKER_RE = re.compile(r"(?P<co>[A-Z][\w&.\-]*(?:\s+[A-Z][\w&.\-]*){0,3})\s*\((?P<tk>[A-Z]{1,5})\)")
 TICKER_RE = re.compile(r"\b(?:NASDAQ|NYSE(?:\s+American|\s+MKT|\s+Arca)?|NYSEAMERICAN|OTCQX|OTCQB|OTC|CBOE)"
                        r"\s*:\s*\$?([A-Z][A-Z.\-]{0,5})\b", re.I)
 FOREIGN_RE = re.compile(r"\b(Royal|Canadian|Australian|British|UK|Ministry|Indian|NATO|European|German|"
                         r"Japanese|Korean|Taiwan|Israeli|Polish|Ukrainian|Saudi|Emirati)\b")
+# Short queries also return commercial deals, so a headline must point at the U.S. government,
+# or come from an outlet that only covers government contracting.
+GOV_HINT_RE = re.compile(
+    r"\b(U\.S\.|US|USA|[Ff]ederal|[Gg]overnment|[Mm]ilitary|[Dd]efen[cs]e|Pentagon|DoD|Department of|"
+    r"[Tt]ask [Oo]rder|IDIQ|Army|Navy|Naval|Air Force|Marine Corps|Marines|Coast Guard|Space Force|NASA|DARPA|"
+    r"DHS|VA|FBI|CBP|ICE|FEMA|NIH|CDC|BARDA|HHS|USDA|IRS|GSA|FAA|NOAA|Treasury|State Department|SOCOM|DISA|"
+    r"DLA|NGA|NRO|DTRA|Missile|missiles?|[Mm]unitions|[Hh]ypersonic|Golden Dome|[Ss]ubmarines?|[Ww]arships?|"
+    r"ICBM|Veterans)\b")
+GOV_OUTLETS = ("govcon wire", "executivegov", "executivebiz", "washington technology", "defense news",
+               "breaking defense", "defence blog", "defense daily", "inside defense", "fedscoop",
+               "federal news network", "government executive", "govexec", "military.com", "army recognition",
+               "naval news", "air & space forces", "defensescoop", "the war zone", "defense one",
+               "national defense", "nextgov", "orangeslices", "spacenews", "war.gov", "defense.gov")
 US_RE = re.compile(r"\b(U\.?S\.?|American|Pentagon|federal|Department of)\b")
 AGENCY_WORDS = [
     ("Space Force", "Space Force"), ("Air Force", "Air Force"), ("Marine Corps", "Marine Corps"),
@@ -192,8 +224,11 @@ def _headline_parts(title: str):
     t = re.sub(r"\s+-\s+[^-]+$", "", title).strip()   # drop " - Outlet"
     if " | " in t:
         t = t.split(" | ")[-1].strip()
-    tickers = [m.group(1).upper().rstrip(".") for m in TICKER_RE.finditer(t)]
+    tickers = [(m.group(1).upper().rstrip("."), None) for m in TICKER_RE.finditer(t)]
     bare = re.sub(r"\(\s*\)", "", TICKER_RE.sub("", t))
+    # "Amentum (AMTM) wins ...": a bare ticker in brackets, checked against the name before it
+    tickers += [(m.group("tk"), m.group("co")) for m in PAREN_TICKER_RE.finditer(bare)]
+    bare = re.sub(r"\s*\([A-Z]{1,5}\)", "", bare)
     names = []
     m = LEAD_RE.match(bare)
     if m:
@@ -211,15 +246,20 @@ def _headline_parts(title: str):
 def news_signals(cfg: dict, index) -> list[dict]:
     queries = cfg.get("news_queries") or DEFAULT_NEWS_QUERIES
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=cfg["news_max_age_hours"])
-    items, seen_titles = [], set()
-    for q in queries:
+    items, seen_titles, stale = [], set(), []
+    for i, q in enumerate(queries):
+        if i:
+            time.sleep(1)   # be polite: one query a second
         url = GNEWS + "?" + urllib.parse.urlencode({"q": q, "hl": "en-US", "gl": "US", "ceid": "US:en"})
         try:
             root = ET.fromstring(http(url, headers={"Accept": "application/rss+xml"}, raw=True, timeout=45))
         except Exception as e:  # noqa: BLE001
             log(f"News query failed: {e}")
             continue
-        for it in root.iter("item"):
+        found = list(root.iter("item"))
+        if len(found) >= 100:
+            stale.append(q)
+        for it in found:
             title = html.unescape(it.findtext("title") or "")
             if title in seen_titles:
                 continue
@@ -243,11 +283,14 @@ def news_signals(cfg: dict, index) -> list[dict]:
             continue
         if FOREIGN_RE.search(headline) and not US_RE.search(headline):
             continue
+        outlet = it.findtext("source") or "news"
+        if not GOV_HINT_RE.search(headline) and not any(o in outlet.lower() for o in GOV_OUTLETS):
+            continue
         hit = None
-        for tk in tickers:
+        for tk, co in tickers:
             rec = index.by_ticker.get(tk)
-            if rec:
-                hit = (0, rec, f"{tk} (ticker in headline)")
+            if rec and (co is None or normalize(co).split()[:1] == normalize(rec["name"]).split()[:1]):
+                hit = (0, rec, f"{co + ' ' if co else ''}({tk}) ticker in headline")
                 break
         if not hit:
             hit = index.match(names, loose=True)
@@ -263,17 +306,26 @@ def news_signals(cfg: dict, index) -> list[dict]:
         for word, label in AGENCY_WORDS:
             if re.search(rf"\b{re.escape(word)}\b", headline) and label not in agencies:
                 agencies.append(label)
-        outlet = it.findtext("source") or "news"
-        sig = _signal(key, f"News: {outlet}", "Press release / news", hit,
+        sig = _signal(key, f"News: {outlet}", "Press release / news", hit, **contract_terms(headline),
                       amount=amount, amount_note="from headline" if amount else "amount not in headline",
                       agency=", ".join(agencies[:2]), description=headline,
                       date=published.astimezone().strftime("%Y-%m-%d %H:%M"),
                       url=it.findtext("link") or "")
-        if key not in by_key:  # same story from several outlets: keep the earliest
+        if key not in by_key:  # same story from several outlets: keep the earliest, pool the details
             by_key[key] = sig
             signals.append(sig)
-        elif sig["date"] < by_key[key]["date"]:
-            by_key[key].update(date=sig["date"], url=sig["url"], source=sig["source"])
+            continue
+        first = by_key[key]
+        first["years"] = first.get("years") or sig.get("years")
+        first["ceiling"] = first.get("ceiling") or sig.get("ceiling")
+        first["shared"] = first.get("shared") or sig.get("shared")
+        if sig["tier"] < first["tier"]:
+            first.update(tier=sig["tier"], matched_name=sig["matched_name"])
+        if sig["date"] < first["date"]:
+            first.update(date=sig["date"], url=sig["url"], source=sig["source"], description=sig["description"])
+    if stale:
+        log(f"News: {len(stale)} queries hit Google's 100-result cap and may miss stories; "
+            f"split them up: {stale}")
     log(f"News: {len(items)} headlines checked, {len(signals)} contract wins by public companies")
     return signals
 
@@ -344,7 +396,7 @@ def sec_signals(cfg: dict, index) -> list[dict]:
             continue
         signals.append(_signal(
             f"sec:{adsh}", "SEC filing", f"{form} (items {', '.join(sorted(items)) or 'n/a'})",
-            (0, company, f"{company['name']} (filer)"),
+            (0, company, f"{company['name']} (filer)"), **contract_terms(sentence),
             amount=parse_amount(sentence), amount_note="from filing text",
             agency=(GOV_RE.search(sentence).group(0) if GOV_RE.search(sentence) else ""),
             description=sentence, date=src.get("file_date"), url=url))

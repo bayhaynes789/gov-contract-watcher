@@ -32,6 +32,8 @@ DEFAULT_CONFIG = {
     "small_company_max_revenue_usd": 1_000_000_000,
     "hot_pct_of_market_cap": 2.0,
     "hot_pct_of_revenue": 5.0,
+    "large_cap_min_usd": 10_000_000_000,
+    "large_cap_hot_pct_of_market_cap": 10.0,
     "include_larger_companies": True,
     "larger_company_min_award_usd": 250_000_000,
     "include_otc": True,
@@ -64,6 +66,12 @@ FRONTIER HORIZON PHOENIX VECTOR ORION MERIDIAN VANGUARD SENTINEL GUARDIAN CORNER
 KEYSTONE BLUE RED GREEN BLACK WHITE GOLD SILVER STAR NEW GREAT TOTAL PRIME ELITE CORE
 ARMY NAVY AIR FORCE SPACE MARINE MARINES PENTAGON NASA GOVERNMENT DEPARTMENT CONTRACT
 CONTRACTS COMPANY FIRM STARTUP LOCAL STATE CITY COUNTY REPORT NEWS EXCLUSIVE UPDATE
+""".split())
+
+# Words a subsidiary adds to its parent's name ("Amentum Services", "Parsons Government Services").
+GENERIC_TAIL = set("""
+SERVICES SERVICE FEDERAL GOVERNMENT SOLUTIONS SYSTEMS TECHNOLOGIES TECHNOLOGY DEFENSE DEFENCE
+INTERNATIONAL GROUP USA US AMERICA NORTH MISSION SPACE AEROSPACE SECURITY ENGINEERING
 """.split())
 
 MATCH_LABELS = {0: "Exact name", 1: "Known subsidiary", 2: "Name prefix", 3: "Probable, verify"}
@@ -187,6 +195,58 @@ def parse_amount(text: str):
     return val * mult
 
 
+# ------------------------------------------------------------------ contract terms
+
+_NUM = r"\d{1,2}(?:\.\d)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty"
+_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+          "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20}
+BASE_OPTIONS_RE = re.compile(rf"\bbase (?:period|year)s? (?:and|plus|with) ({_NUM}) (?:one-year )?option", re.I)
+YEARS_RE = re.compile(rf"\b({_NUM})[- ]years?\b(?![- ]old)|\bover (?:a |the next )?({_NUM}) years\b", re.I)
+MONTHS_RE = re.compile(rf"\b({_NUM})[- ]months?\b", re.I)
+THROUGH_RE = re.compile(r"\b(?:through|until|thru|ending in)\s+(?:fiscal\s+(?:year\s+)?|FY\s?)?(20\d\d)\b", re.I)
+CEILING_RE = re.compile(r"\b(up to|ceiling|potential(?:ly)? (?:worth|value)|could (?:be worth|reach|total)|"
+                        r"if all options|maximum (?:value|potential)|IDIQ|indefinite[- ]delivery|BPA|"
+                        r"blanket purchase)\b", re.I)
+SHARED_RE = re.compile(r"\b(multiple[- ]award|multi[- ]award|multiple[- ]vendor|shared ceiling|contract vehicle|"
+                       r"on-?ramp(?:ed)?|GWAC|CLPS|(?:one of|among) (?:\d+|two|three|four|five|six|seven|eight|"
+                       r"nine|ten|several|multiple|\w+ other) (?:companies|firms|vendors|awardees|contractors|"
+                       r"teams|winners|businesses))\b", re.I)
+
+
+def _num_word(x: str) -> float:
+    return _WORDS.get(x.lower()) or float(x)
+
+
+def contract_terms(text: str) -> dict:
+    """Length in years and value caveats read from award wording.
+
+    years: contract length when stated ("5-year", "over 10 years", "through 2031").
+    ceiling: the value is a maximum (IDIQ, "up to"), so orders may total less.
+    shared: the value is a ceiling shared by several companies (multiple-award vehicle).
+    """
+    text = text or ""
+    years = None
+    m = BASE_OPTIONS_RE.search(text)
+    if m:
+        years = 1 + _num_word(m.group(1))
+    if years is None:
+        found = [_num_word(a or b) for a, b in YEARS_RE.findall(text)]
+        if found:
+            years = max(found)
+    if years is None:
+        m = MONTHS_RE.search(text)
+        if m:
+            years = _num_word(m.group(1)) / 12
+    if years is None:
+        m = THROUGH_RE.search(text)
+        if m:
+            years = max(1.0, int(m.group(1)) - dt.date.today().year + 0.5)
+    if years is not None and not 0 < years <= 30:
+        years = None
+    shared = bool(SHARED_RE.search(text)) and not re.search(r"\btask order\b", text, re.I)
+    return {"years": years, "ceiling": bool(CEILING_RE.search(text)), "shared": shared}
+
+
 # ------------------------------------------------------------------- name matching
 
 def normalize(name: str) -> str:
@@ -303,6 +363,11 @@ class CompanyIndex:
             if head in self.by_norm and (k > 1 or self.distinctive(head)):
                 return 2, self.by_norm[head]
         first = toks[0]
+        # "Amentum Services" -> Amentum: a one-word company name plus generic words. Needed because
+        # some brand names are also rare dictionary words (amentum, parsons).
+        if (loose and len(toks) > 1 and first in self.by_norm and len(first) >= 5
+                and first not in COMMON_WORDS and all(t in GENERIC_TAIL for t in toks[1:])):
+            return 3, self.by_norm[first]
         if loose and self.distinctive(first) and len(self.first_word.get(first, ())) == 1:
             return 3, self.by_cik[next(iter(self.first_word[first]))]
         return None
@@ -445,11 +510,15 @@ def enrich(signals: list[dict], cfg: dict) -> list[dict]:
         mcap = mcache.value(c["ticker"])
         rev = fin.get("revenue")
         amount = s.get("amount")
+        years = s.get("years")
+        # Multi-year awards are compared per year, so a 10-year $1B award counts like $100M.
+        annual = amount / years if amount and years and years > 1.5 else None
+        basis = annual or amount
         s.update({
             "ticker": c["ticker"], "company_name": c["name"], "exchange": c["exchange"],
-            "market_cap": mcap, "revenue": rev,
-            "pct_mcap": amount / mcap * 100 if amount and mcap else None,
-            "pct_rev": amount / rev * 100 if amount and rev else None,
+            "market_cap": mcap, "revenue": rev, "annual": annual,
+            "pct_mcap": basis / mcap * 100 if basis and mcap else None,
+            "pct_rev": basis / rev * 100 if basis and rev else None,
         })
         if amount is not None and amount < cfg["min_award_usd"]:
             continue
@@ -463,18 +532,28 @@ def enrich(signals: list[dict], cfg: dict) -> list[dict]:
         else:
             small = None
             s["size"] = "size unknown"
-        material = ((s["pct_mcap"] or 0) >= cfg["hot_pct_of_market_cap"]
-                    or (s["pct_rev"] or 0) >= cfg["hot_pct_of_revenue"])
-        if small is None:
-            s["bucket"] = "hot" if material else "unknown"
+        if mcap is not None and mcap >= cfg["large_cap_min_usd"]:
+            # Big primes win billion-dollar awards every month; only a very large one is news.
+            material = (s["pct_mcap"] or 0) >= cfg["large_cap_hot_pct_of_market_cap"]
+        else:
+            material = ((s["pct_mcap"] or 0) >= cfg["hot_pct_of_market_cap"]
+                        or (s["pct_rev"] or 0) >= cfg["hot_pct_of_revenue"])
+        if s.get("shared"):
+            if small is False:
+                continue      # a larger company's slot on a shared vehicle rarely moves anything
+            s["bucket"] = "shared"
+        elif material:
+            s["bucket"] = "hot"   # any size: a $5B award to a $6B company matters as much as a small cap's win
+        elif small is None:
+            s["bucket"] = "unknown"
         elif small:
-            s["bucket"] = "hot" if material else "small"
+            s["bucket"] = "small"
         elif cfg["include_larger_companies"] and (amount or 0) >= cfg["larger_company_min_award_usd"]:
             s["bucket"] = "large"
         else:
             continue
         out.append(s)
-    order = {"hot": 0, "small": 1, "unknown": 2, "large": 3}
+    order = {"hot": 0, "small": 1, "unknown": 2, "shared": 3, "large": 4}
     out.sort(key=lambda r: (order[r["bucket"]], -(r["pct_mcap"] or r["pct_rev"] or -1), -(r.get("amount") or 0)))
     return out
 
@@ -500,30 +579,47 @@ def save_state(state: dict) -> None:
 # ------------------------------------------------------------------------ output
 
 SECTIONS = [
-    ("hot", "Priority: small companies where the award is material",
-     "Market cap under {small} (or revenue under {smallrev} when no price is available), and the award is "
-     "at least {hp}% of market cap or {hr}% of annual revenue."),
+    ("hot", "Priority: the award is material to the company",
+     "The award is at least {hp}% of market cap or {hr}% of annual revenue ({lhp}% of market cap for companies "
+     "over {lcap}), per year when the contract length is stated. Biggest share of the company first."),
     ("small", "Other small-company wins", "Market cap under {small}, or revenue under {smallrev}."),
     ("unknown", "Public companies of unknown size",
      "No price or revenue on file. Many are small or foreign listings, so check them by hand."),
-    ("large", "Larger companies, big awards", "Above the small-company line, award at least {big}."),
+    ("shared", "Small companies on shared contract vehicles",
+     "The value is a ceiling shared with other companies, so this company's share is unknown. "
+     "Not counted as material."),
+    ("large", "Larger companies, big awards", "Above the small-company line and not material, award at least {big}."),
 ]
+
+
+def _value_notes(r) -> list[str]:
+    notes = [r.get("amount_note") or ""]
+    if r.get("annual"):
+        notes.append(f"about {money(r['annual'])}/yr over {r['years']:g} yrs")
+    if r.get("shared"):
+        notes.append("shared ceiling")
+    elif r.get("ceiling"):
+        notes.append("ceiling: orders may total less")
+    return [n for n in notes if n]
 
 
 def render(rows: list[dict], cfg: dict, summary: str, extra_links: list[tuple[str, str]]):
     fmt = {"small": money(cfg["small_cap_max_usd"]), "smallrev": money(cfg["small_company_max_revenue_usd"]),
            "hp": cfg["hot_pct_of_market_cap"],
-           "hr": cfg["hot_pct_of_revenue"], "big": money(cfg["larger_company_min_award_usd"])}
+           "hr": cfg["hot_pct_of_revenue"], "big": money(cfg["larger_company_min_award_usd"]),
+           "lhp": cfg["large_cap_hot_pct_of_market_cap"], "lcap": money(cfg["large_cap_min_usd"])}
     hot = [r for r in rows if r["bucket"] == "hot"]
     small = [r for r in rows if r["bucket"] in ("hot", "small")]
 
     def brief(r):
         amt = money(r["amount"]) if r.get("amount") else "amount n/a"
-        extra = f" ({pct(r['pct_mcap'])} of mkt cap)" if r.get("pct_mcap") else ""
+        per = "/yr" if r.get("annual") else ""
+        bits = [f"{pct(r[k])} of {label}" for k, label in (("pct_mcap", "mkt cap"), ("pct_rev", "rev")) if r.get(k)]
+        extra = f" ({', '.join(bits)}{per})" if bits else ""
         return f"{r['ticker']} {amt}{extra}"
 
     if hot:
-        subject = f"{cfg['subject_prefix']} {len(hot)} material small-cap win{'s' * (len(hot) != 1)}: " + \
+        subject = f"{cfg['subject_prefix']} {len(hot)} material win{'s' * (len(hot) != 1)}: " + \
             ", ".join(brief(r) for r in hot[:3])
     elif small:
         subject = f"{cfg['subject_prefix']} {len(small)} small-cap win{'s' * (len(small) != 1)}: " + \
@@ -541,8 +637,10 @@ def render(rows: list[dict], cfg: dict, summary: str, extra_links: list[tuple[st
             continue
         lines.append(f"== {title} ==")
         for r in group:
+            per = " per year" if r.get("annual") else ""
             lines.append(f"{r['ticker']} ({r['exchange']}, {r['size']}, mkt cap {money(r['market_cap'])}): "
-                         f"{money(r.get('amount'))} = {pct(r['pct_mcap'])} of mkt cap, {pct(r['pct_rev'])} of revenue")
+                         f"{money(r.get('amount'))} ({'; '.join(_value_notes(r))}) = "
+                         f"{pct(r['pct_mcap'])} of mkt cap, {pct(r['pct_rev'])} of revenue{per}")
             lines.append(f"   {r['source']} - {r['kind']} - {r.get('agency') or ''} - {r.get('date') or ''}")
             lines.append(f"   {(r.get('description') or '')[:200]}")
             lines.append(f"   Matched '{r['matched_name']}' -> {r['company_name']} [{MATCH_LABELS[r['tier']]}]")
@@ -556,6 +654,9 @@ def render(rows: list[dict], cfg: dict, summary: str, extra_links: list[tuple[st
     th = 'style="text-align:left;padding:6px 8px;border-bottom:2px solid #d0d5dd;font-size:12px;color:#475467;white-space:nowrap"'
     td = 'style="padding:8px;border-bottom:1px solid #eaecf0;vertical-align:top;font-size:13px;color:#101828"'
     muted = "font-size:12px;color:#667085"
+
+    def per_yr(r, k="pct_mcap"):
+        return f" <span style='{muted}'>per yr</span>" if r.get("annual") and r.get(k) is not None else ""
     parts = [f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{e(subject)}</title></head>
 <body style="margin:0;padding:24px;background:#f9fafb;font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
 <div style="max-width:1100px;margin:0 auto;background:#fff;border:1px solid #eaecf0;border-radius:8px;padding:24px">
@@ -580,9 +681,10 @@ def render(rows: list[dict], cfg: dict, summary: str, extra_links: list[tuple[st
                 f"<span style='font-size:12px'>{e(r['company_name'])}</span><br>"
                 f"<span style='{muted}'>{e(r['size'])}, mkt cap {e(money(r['market_cap']))}</span></td>"
                 f"<td {td}><b>{e(money(r.get('amount')) if r.get('amount') else 'not stated')}</b><br>"
-                f"<span style='{muted}'>{e(r.get('amount_note') or '')}</span></td>"
-                f"<td {td}><b>{e(pct(r['pct_mcap']))}</b></td>"
-                f"<td {td}>{e(pct(r['pct_rev']))}<br><span style='{muted}'>rev {e(money(r['revenue']))}</span></td>"
+                f"<span style='{muted}'>{'<br>'.join(e(n) for n in _value_notes(r))}</span></td>"
+                f"<td {td}><b>{e(pct(r['pct_mcap']))}</b>{per_yr(r)}</td>"
+                f"<td {td}>{e(pct(r['pct_rev']))}{per_yr(r, 'pct_rev')}<br>"
+                f"<span style='{muted}'>rev {e(money(r['revenue']))}</span></td>"
                 f"<td {td}><b>{e(r['source'])}</b><br><span style='{muted}'>{e(r['kind'])}<br>"
                 f"{e(r.get('agency') or '')}<br>{e(r.get('date') or '')}</span></td>"
                 f"<td {td}>{e((r.get('description') or '')[:260])}<br><span style='{muted}'>"
