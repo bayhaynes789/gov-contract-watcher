@@ -16,8 +16,9 @@ import datetime as dt
 import json
 import os
 import sys
+import time
 
-from core import (REPORTS_DIR, CompanyIndex, enrich, load_config, load_dotenv, load_state, log,
+from core import (CACHE_DIR, REPORTS_DIR, CompanyIndex, enrich, load_config, load_dotenv, load_state, log,
                   notify, render, save_state)
 from sources import SOURCES, dod_daily_link
 
@@ -39,12 +40,27 @@ def main() -> int:
 
     index = CompanyIndex(cfg)
     signals, failed = [], []
+    # Slow-moving sources (FPDS) don't need checking every 5 minutes; skip them until they're due.
+    last_file = CACHE_DIR / "last_checked.json"
+    try:
+        last = json.loads(last_file.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        last = {}
     for name in wanted:
+        every = (cfg.get("min_minutes_between_checks") or {}).get(name, 0)
+        ago = (time.time() - last.get(name, 0)) / 60
+        if every and not args.sources and ago < every - 0.5:
+            log(f"{name}: checked {ago:.0f} min ago, next check in {every - ago:.0f} min")
+            continue
         try:
             signals += SOURCES[name](cfg, index)
+            last[name] = time.time()
         except Exception as e:  # noqa: BLE001 - one broken source shouldn't stop the others
             log(f"{name} failed: {e}")
             failed.append(name)
+    if not args.dry_run:
+        CACHE_DIR.mkdir(exist_ok=True)
+        last_file.write_text(json.dumps(last))
 
     state = load_state()
     fresh, keys = [], set()

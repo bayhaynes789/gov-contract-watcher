@@ -14,6 +14,9 @@
   "include_larger_companies": true,
   "larger_company_min_award_usd": 250000000,
   "include_otc": true,
+  "min_minutes_between_checks": {
+    "fpds": 30
+  },
   "fpds_lookback_days": 2,
   "fpds_include_modifications": true,
   "fpds_modification_min_usd": 10000000,

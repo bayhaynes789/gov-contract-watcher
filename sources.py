@@ -17,7 +17,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
-from core import JsonCache, contract_terms, http, log, normalize, parse_amount, sec_headers
+from core import JsonCache, contract_terms, eastern, http, log, normalize, parse_amount, sec_headers
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 
@@ -195,12 +195,18 @@ AWARDEE_RE = re.compile(r"\b(?:awards|taps|picks|selects|chooses|hands|gives)\s+
 PAREN_TICKER_RE = re.compile(r"(?P<co>[A-Z][\w&.\-]*(?:\s+[A-Z][\w&.\-]*){0,3})\s*\((?P<tk>[A-Z]{1,5})\)")
 TICKER_RE = re.compile(r"\b(?:NASDAQ|NYSE(?:\s+American|\s+MKT|\s+Arca)?|NYSEAMERICAN|OTCQX|OTCQB|OTC|CBOE)"
                        r"\s*:\s*\$?([A-Z][A-Z.\-]{0,5})\b", re.I)
-FOREIGN_RE = re.compile(r"\b(Royal|Canadian|Australian|British|UK|Ministry|Indian|NATO|European|German|"
-                        r"Japanese|Korean|Taiwan|Israeli|Polish|Ukrainian|Saudi|Emirati)\b")
+FOREIGN_RE = re.compile(
+    r"\b(Royal|Canadian|Canada|Australian|Australia|British|UK|U\.K\.|Ministry|Indian|India|NATO|European|EU|"
+    r"German|Germany|Japanese|Japan|Korean|Korea|Taiwan|Israeli|Israel|Polish|Poland|Ukrainian|Ukraine|Saudi|"
+    r"Emirati|UAE|Middle East|Gulf|Argentin\w*|Mexic\w*|Brazil\w*|Chile\w*|Colombia\w*|Peru\w*|Philippine\w*|"
+    r"Indonesia\w*|Vietnam\w*|Thai|Thailand|Singapore\w*|Malaysia\w*|Qatar\w*|Kuwait\w*|Bahrain\w*|Egypt\w*|"
+    r"Morocc\w*|Turk\w*|Türkiye|Greek|Greece|Romania\w*|Czech|Danish|Denmark|Dutch|Netherlands|Norw\w*|Swed\w*|"
+    r"Finland|Finnish|Spanish|Spain|Ital\w*|French|France|Belgi\w*|Swiss|Switzerland|Austria\w*|Baltic|Lithuania\w*|"
+    r"Latvia\w*|Estonia\w*|New Zealand|African|Africa|Nigeria\w*|Kenya\w*|Pakistan\w*|Bangladesh\w*|Chinese|China)\b")
 # Short queries also return commercial deals, so a headline must point at the U.S. government,
 # or come from an outlet that only covers government contracting.
 GOV_HINT_RE = re.compile(
-    r"\b(U\.S\.|US|USA|[Ff]ederal|[Gg]overnment|[Mm]ilitary|[Dd]efen[cs]e|Pentagon|DoD|Department of|"
+    r"\b(U\.S\.(?!\$)|US(?!\$)|USA|[Ff]ederal|[Gg]overnment|[Mm]ilitary|[Dd]efen[cs]e|Pentagon|DoD|Department of|"
     r"[Tt]ask [Oo]rder|IDIQ|Army|Navy|Naval|Air Force|Marine Corps|Marines|Coast Guard|Space Force|NASA|DARPA|"
     r"DHS|VA|FBI|CBP|ICE|FEMA|NIH|CDC|BARDA|HHS|USDA|IRS|GSA|FAA|NOAA|Treasury|State Department|SOCOM|DISA|"
     r"DLA|NGA|NRO|DTRA|Missile|missiles?|[Mm]unitions|[Hh]ypersonic|Golden Dome|[Ss]ubmarines?|[Ww]arships?|"
@@ -210,7 +216,7 @@ GOV_OUTLETS = ("govcon wire", "executivegov", "executivebiz", "washington techno
                "federal news network", "government executive", "govexec", "military.com", "army recognition",
                "naval news", "air & space forces", "defensescoop", "the war zone", "defense one",
                "national defense", "nextgov", "orangeslices", "spacenews", "war.gov", "defense.gov")
-US_RE = re.compile(r"\b(U\.?S\.?|American|Pentagon|federal|Department of)\b")
+US_RE = re.compile(r"\b(U\.?S\.?(?!\$)|American|Pentagon|federal|Department of)\b")
 AGENCY_WORDS = [
     ("Space Force", "Space Force"), ("Air Force", "Air Force"), ("Marine Corps", "Marine Corps"),
     ("Navy", "Navy"), ("Army", "Army"), ("Coast Guard", "Coast Guard"), ("DARPA", "DARPA"),
@@ -360,7 +366,7 @@ def news_signals(cfg: dict, index) -> list[dict]:
         sig = _signal(key, f"News: {outlet}", "Press release / news", hit, **contract_terms(headline),
                       amount=amount, amount_note="from headline" if amount else "amount not in headline",
                       agency=", ".join(agencies[:2]), description=headline,
-                      date=published.astimezone().strftime("%Y-%m-%d %H:%M"),
+                      date=eastern(published), published=published.astimezone(dt.timezone.utc).isoformat(),
                       url=link or "")
         if key not in by_key:  # same story from several outlets: keep the earliest, pool the details
             by_key[key] = sig
@@ -372,8 +378,9 @@ def news_signals(cfg: dict, index) -> list[dict]:
         first["shared"] = first.get("shared") or sig.get("shared")
         if sig["tier"] < first["tier"]:
             first.update(tier=sig["tier"], matched_name=sig["matched_name"])
-        if sig["date"] < first["date"]:
-            first.update(date=sig["date"], url=sig["url"], source=sig["source"], description=sig["description"])
+        if sig["published"] < first["published"]:
+            first.update(date=sig["date"], published=sig["published"], url=sig["url"], source=sig["source"],
+                         description=sig["description"])
     log(f"News ({provider}): {len(items)} headlines checked, {len(signals)} contract wins by public companies")
     return signals
 
@@ -390,7 +397,9 @@ GOV_RE = re.compile(
     r"General Services Administration|Defense Health Agency)\b", re.I)
 
 
-AWARDED_RE = re.compile(r"\b(awarded|won|secured|selected|received an? (?:[\w$.,-]+ ){0,4}?(?:contract|award|order))\b", re.I)
+AWARDED_RE = re.compile(r"\b(awarded|awards|wins|won|secures|secured|lands|landed|selected|"
+                        r"receives? an? (?:[\w$.,-]+ ){0,4}?(?:contract|award|order)|"
+                        r"received an? (?:[\w$.,-]+ ){0,4}?(?:contract|award|order))\b", re.I)
 CONTRACTISH_RE = re.compile(r"\b(contracts?|task orders?|delivery orders?|IDIQ|award)\b", re.I)
 BOILERPLATE_RE = re.compile(r"forward-looking|\brisks?\b|\bcould\b|\bmay not\b|uncertaint|no assurance|\bmeans\b", re.I)
 
@@ -402,54 +411,136 @@ def _html_text(raw: bytes) -> str:
     return re.sub(r"\s+", " ", html.unescape(s))
 
 
+EDGAR_CURRENT = "https://www.sec.gov/cgi-bin/browse-edgar"
+
+
+def _sentence(text: str) -> str:
+    """First sentence that reads like a U.S. government award with a dollar amount."""
+    for sent in re.split(r"(?<=[.!?])(?<!U\.S\.)\s+(?=[A-Z\"“])", text):
+        if (AWARDED_RE.search(sent) and CONTRACTISH_RE.search(sent) and GOV_RE.search(sent)
+                and parse_amount(sent) and not BOILERPLATE_RE.search(sent)):
+            # drop the exhibit header SEC documents start with ("EX-99.1 2 ex99-1.htm EX-99.1 Exhibit 99.1")
+            sent = re.sub(r"^EX-\d+\.\d+\s+\d+\s+\S+\s+(?:EX-\d+\.\d+\s+)?(?:\S+\s+)?(?:Exhibit\s+\d+\.\d+\s+)?", "", sent.strip())
+            return sent[:400]
+    return ""
+
+
+def _current_filings(form: str) -> list[dict]:
+    """SEC's live list of the latest filings of one form type, updated within a minute of filing."""
+    url = EDGAR_CURRENT + "?" + urllib.parse.urlencode(
+        {"action": "getcurrent", "type": form, "owner": "include", "count": 100, "output": "atom"})
+    root = ET.fromstring(http(url, headers=sec_headers(), raw=True, timeout=30))
+    out = []
+    for e in root.findall(ATOM + "entry"):
+        title = e.findtext(ATOM + "title") or ""
+        link = e.find(ATOM + "link")
+        m = re.search(r"\((\d{10})\)", title)
+        acc = re.search(r"/(\d{10}-\d{2}-\d{6})-index", link.get("href", "") if link is not None else "")
+        if not (m and acc) or "(Filer)" not in title:
+            continue
+        summary = html.unescape(e.findtext(ATOM + "summary") or "")
+        out.append({"cik": int(m.group(1)), "adsh": acc.group(1), "form": title.split(" - ")[0].strip(),
+                    "items": set(re.findall(r"Item (\d\.\d\d)", summary)),
+                    "time": e.findtext(ATOM + "updated") or ""})
+    return out
+
+
+def _filing_docs(cik: int, adsh: str, cache: JsonCache) -> list[str]:
+    """The filing's main document and press-release exhibits, press releases first."""
+    key = f"idx:{adsh}"
+    names = cache.value(key)
+    if names is None:
+        folder = f"https://www.sec.gov/Archives/edgar/data/{cik}/{adsh.replace('-', '')}"
+        listing = http(folder + "/index.json", headers=sec_headers(), timeout=30)
+        names = [i["name"] for i in listing.get("directory", {}).get("item", [])
+                 if re.search(r"\.html?$", i["name"], re.I) and "index" not in i["name"].lower()
+                 and not re.match(r"R\d+\.htm", i["name"])]
+        names.sort(key=lambda n: (not re.search(r"ex[-_]?99|press|pr\d", n, re.I), n))
+        names = names[:3]
+        cache.put(key, names)
+    return names
+
+
 def sec_signals(cfg: dict, index) -> list[dict]:
     today = dt.date.today()
+    cache = JsonCache("sec_docs.json", max_age_days=3)
+    filings = {}   # adsh -> {cik, form, items, time, docs}
+
+    # 1. Live feed of the latest 8-K and 6-K filings: minutes after a company files.
+    for form in ("8-K", "6-K"):
+        try:
+            for f in _current_filings(form):
+                if f["cik"] in index.by_cik:
+                    filings.setdefault(f["adsh"], {**f, "docs": None})
+        except Exception as e:  # noqa: BLE001
+            log(f"SEC live feed ({form}) failed: {e}")
+    live = len(filings)
+
+    # 2. Full-text search, which also covers anything filed while the watcher wasn't running.
     params = {"q": '"awarded" "contract"', "forms": "8-K,6-K", "dateRange": "custom",
               "startdt": (today - dt.timedelta(days=cfg["sec_lookback_days"])).isoformat(), "enddt": today.isoformat()}
-    data = http(EFTS + "?" + urllib.parse.urlencode(params), headers=sec_headers(), timeout=60)
-    filings = {}
-    for h in data.get("hits", {}).get("hits", []):
-        adsh, _, fname = h["_id"].partition(":")
-        filings.setdefault(adsh, (h["_source"], fname))
+    try:
+        data = http(EFTS + "?" + urllib.parse.urlencode(params), headers=sec_headers(), timeout=60)
+        for h in data.get("hits", {}).get("hits", []):
+            adsh, _, fname = h["_id"].partition(":")
+            src = h["_source"]
+            cik = int((src.get("ciks") or ["0"])[0])
+            if adsh not in filings:
+                filings[adsh] = {"cik": cik, "adsh": adsh, "form": src.get("form") or "",
+                                 "items": set(src.get("items") or []), "time": src.get("file_date") or "",
+                                 "docs": [fname]}
+    except Exception as e:  # noqa: BLE001
+        log(f"SEC full-text search failed: {e}")
 
-    doc_cache = JsonCache("sec_docs.json", max_age_days=3)
     signals = []
-    for adsh, (src, fname) in filings.items():
-        items = set(src.get("items") or [])
-        form = src.get("form") or ""
+    for adsh, f in filings.items():
+        items, form = f["items"], f["form"]
         if items & {"2.02", "2.03"}:  # earnings releases and loan agreements, not contract wins
             continue
         if form.startswith("8-K") and not items & {"1.01", "7.01", "8.01"}:
             continue
-        cik = int((src.get("ciks") or ["0"])[0])
-        company = index.by_cik.get(cik)
+        company = index.by_cik.get(f["cik"])
         if not company:
             continue
-        url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{adsh.replace('-', '')}/{fname}"
-        sentence = doc_cache.value(url)
-        if sentence is None:
-            try:
-                text = _html_text(http(url, headers=sec_headers(), raw=True, timeout=60))
-            except Exception as e:  # noqa: BLE001
-                log(f"  SEC document fetch failed: {e}")
-                continue
-            sentence = ""
-            for sent in re.split(r"(?<=[.!?])(?<!U\.S\.)\s+(?=[A-Z\"“])", text):
-                if (AWARDED_RE.search(sent) and CONTRACTISH_RE.search(sent) and GOV_RE.search(sent)
-                        and parse_amount(sent) and not BOILERPLATE_RE.search(sent)):
-                    sentence = sent.strip()[:400]
-                    break
-            doc_cache.put(url, sentence)
+        folder = f"https://www.sec.gov/Archives/edgar/data/{f['cik']}/{adsh.replace('-', '')}"
+        try:
+            docs = f["docs"] or _filing_docs(f["cik"], adsh, cache)
+        except Exception as e:  # noqa: BLE001
+            log(f"  SEC filing index failed for {adsh}: {e}")
+            continue
+        sentence, url = "", folder
+        for name in docs:
+            doc_url = f"{folder}/{name}"
+            found = cache.value(doc_url)
+            if found is None:
+                try:
+                    found = _sentence(_html_text(http(doc_url, headers=sec_headers(), raw=True, timeout=60)))
+                except Exception as e:  # noqa: BLE001
+                    log(f"  SEC document fetch failed: {e}")
+                    continue
+                cache.put(doc_url, found)
+                time.sleep(0.15)   # SEC fair-access limit is 10 requests/second
+            if found:
+                sentence, url = found, doc_url
+                break
         if not sentence:
             continue
+        when, published = f["time"], None
+        try:
+            stamp = dt.datetime.fromisoformat(when)
+            if stamp.tzinfo:
+                when, published = eastern(stamp), stamp.isoformat()
+        except ValueError:
+            pass
         signals.append(_signal(
             f"sec:{adsh}", "SEC filing", f"{form} (items {', '.join(sorted(items)) or 'n/a'})",
             (0, company, f"{company['name']} (filer)"), **contract_terms(sentence),
             amount=parse_amount(sentence), amount_note="from filing text",
             agency=(GOV_RE.search(sentence).group(0) if GOV_RE.search(sentence) else ""),
-            description=sentence, date=src.get("file_date"), url=url))
-    doc_cache.save()
-    log(f"SEC: {len(filings)} filings mention awarded contracts, {len(signals)} name a U.S. agency")
+            description=sentence, date=when, published=published, url=url))
+    cache.save()
+    log(f"SEC: {live} new filings in the live feed, {len(filings)} checked in all, "
+        f"{len(signals)} announce a U.S. government award")
     return signals
 
 

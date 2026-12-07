@@ -12,7 +12,7 @@ USAspending is a copy of other systems, so it's always behind:
 |---|---|---|
 | **News and press releases** (Google News) | Minutes to hours | Everything companies announce, including Defense awards. Small caps announce material wins the same day. |
 | **FPDS** (the system USAspending copies from) | Usually the same day | Civilian agencies; most Defense awards are held back about 90 days |
-| **SEC 8-K/6-K filings** | Same day as the filing | Contract wins a company treats as material |
+| **SEC 8-K/6-K filings** (live feed) | Minutes after filing | Contract wins a company treats as material |
 | USAspending (optional, `--sources usaspending`) | 3 to 5 days for civilian, about 90 for Defense | Official record, useful as a backfill |
 
 Each run also links the Defense Department's daily contract list (5pm ET,
@@ -66,26 +66,32 @@ Copy `.env.example` to `.env` and fill in at least one channel:
   anyone who knows the topic name can read the alerts.
 - **Email through Resend:** set `RESEND_API_KEY` and `ALERT_EMAIL_TO`.
 
-## Run it every 15 minutes
+## Run it every 5 minutes
 
-**On this Mac** (runs while the Mac is awake):
+**In the cloud (always on):** the repo is public, so GitHub Actions minutes are
+free. GitHub's own schedule runs late or not at all when GitHub is busy (one
+weekday it ran once in 10 hours), so an outside timer starts the workflow
+instead:
+
+1. Create a fine-grained GitHub token limited to this repo, with
+   **Actions: Read and write** and nothing else.
+2. At cron-job.org, add a job that runs every 5 minutes:
+   - URL: `https://api.github.com/repos/bayhaynes789/gov-contract-watcher/actions/workflows/watch.yml/dispatches`
+   - Method: `POST`
+   - Headers: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`
+   - Body: `{"ref":"main"}`
+   - Success response: `204`
+
+The workflow's own schedule (twice an hour) stays on as a backup. FPDS is
+checked at most every 30 minutes (`min_minutes_between_checks`), since its data
+moves slowly. Each alert shows how many minutes after publication the watcher
+found it.
+
+**On this Mac** (only while it's awake):
 
 ```bash
 ./scripts/install-mac-schedule.sh
 ```
-
-**In the cloud with GitHub Actions** (always on): this folder is a private
-GitHub repo. Add your alert settings as repository secrets (Settings → Secrets
-and variables → Actions, or `gh secret set NAME`). The workflow in
-`.github/workflows/watch.yml` runs:
-
-- every 15 minutes on weekdays from 6am to 8pm ET
-- every 2 hours overnight and on weekends
-
-That uses about 1,400 of the 2,000 free Actions minutes a month for private
-repos. To run every 15 minutes around the clock, make the repo public (Actions
-minutes are free for public repos) or pay for extra minutes. Then change the
-`cron` lines to `*/15 * * * *`.
 
 ## Tune it
 

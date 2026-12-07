@@ -1,11 +1,10 @@
 name: Gov contract watcher
 on:
-  # Times are UTC. Fits the free 2,000 Actions minutes/month for private repos (~1,400 used).
-  schedule:
-    - cron: "*/15 11-23 * * 1-5"    # every 15 min, weekdays 6am-8pm ET (7am-9pm during daylight time)
-    - cron: "0 0-10/2 * * *"        # every 2 hours overnight
-    - cron: "0 12-22/2 * * 0,6"     # every 2 hours on weekend days
+  # An outside timer (cron-job.org) starts this every 5 minutes through the GitHub API, because
+  # GitHub's own schedule runs late or not at all when GitHub is busy. The schedule is a backup.
   workflow_dispatch: {}
+  schedule:
+    - cron: "7,37 * * * *"     # backup: twice an hour, at quiet minutes
 permissions:
   contents: write            # to save state/seen.json so you aren't alerted twice
 concurrency:
@@ -17,6 +16,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with: { ref: main }    # newest alert history, even if this run waited behind another
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/cache@v4
@@ -39,7 +39,10 @@ jobs:
         run: python watch.py
       - name: Save alert history
         run: |
-          git config user.name "contract-watcher"
-          git config user.email "contract-watcher@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state/seen.json 2>/dev/null || exit 0
-          git diff --cached --quiet || (git commit -m "Update alert history" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -q -m "Update alert history"
+            git pull -q --rebase && git push -q
+          fi

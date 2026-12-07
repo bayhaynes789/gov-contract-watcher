@@ -15,6 +15,7 @@ import urllib.request
 from collections import defaultdict
 from email.message import EmailMessage
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 CACHE_DIR = ROOT / "cache"
@@ -37,6 +38,7 @@ DEFAULT_CONFIG = {
     "include_larger_companies": True,
     "larger_company_min_award_usd": 250_000_000,
     "include_otc": True,
+    "min_minutes_between_checks": {"fpds": 30},
     "fpds_lookback_days": 2,
     "fpds_max_signed_age_days": 10,
     "fpds_include_modifications": True,
@@ -161,6 +163,27 @@ class JsonCache:
     def save(self):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.data))
+
+
+ET = ZoneInfo("America/New_York")
+
+
+def eastern(when: dt.datetime) -> str:
+    """'2026-11-30 5:30pm ET'"""
+    t = when.astimezone(ET)
+    return f"{t:%Y-%m-%d} {t.hour % 12 or 12}:{t:%M}{'am' if t.hour < 12 else 'pm'} ET"
+
+
+def lag_text(published_iso) -> str:
+    """How long after publication the watcher found it, e.g. 'found 12 min after publication'."""
+    if not published_iso:
+        return ""
+    mins = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(published_iso)).total_seconds() / 60
+    if mins < 0:
+        return ""
+    if mins < 90:
+        return f"found {mins:.0f} min after publication"
+    return f"found {mins / 60:.1f} hours after publication"
 
 
 def money(x) -> str:
@@ -641,7 +664,9 @@ def render(rows: list[dict], cfg: dict, summary: str, extra_links: list[tuple[st
             lines.append(f"{r['ticker']} ({r['exchange']}, {r['size']}, mkt cap {money(r['market_cap'])}): "
                          f"{money(r.get('amount'))} ({'; '.join(_value_notes(r))}) = "
                          f"{pct(r['pct_mcap'])} of mkt cap, {pct(r['pct_rev'])} of revenue{per}")
-            lines.append(f"   {r['source']} - {r['kind']} - {r.get('agency') or ''} - {r.get('date') or ''}")
+            lag = lag_text(r.get("published"))
+            lines.append(f"   {r['source']} - {r['kind']} - {r.get('agency') or ''} - {r.get('date') or ''}"
+                         + (f" ({lag})" if lag else ""))
             lines.append(f"   {(r.get('description') or '')[:200]}")
             lines.append(f"   Matched '{r['matched_name']}' -> {r['company_name']} [{MATCH_LABELS[r['tier']]}]")
             lines.append(f"   {r['url']}")
@@ -686,7 +711,8 @@ def render(rows: list[dict], cfg: dict, summary: str, extra_links: list[tuple[st
                 f"<td {td}>{e(pct(r['pct_rev']))}{per_yr(r, 'pct_rev')}<br>"
                 f"<span style='{muted}'>rev {e(money(r['revenue']))}</span></td>"
                 f"<td {td}><b>{e(r['source'])}</b><br><span style='{muted}'>{e(r['kind'])}<br>"
-                f"{e(r.get('agency') or '')}<br>{e(r.get('date') or '')}</span></td>"
+                f"{e(r.get('agency') or '')}<br>{e(r.get('date') or '')}"
+                f"{'<br>' + e(lag_text(r.get('published'))) if r.get('published') else ''}</span></td>"
                 f"<td {td}>{e((r.get('description') or '')[:260])}<br><span style='{muted}'>"
                 f"Matched: {e(r['matched_name'])}{warn}</span><br>"
                 f"<a href='{e(r['url'])}' style='font-size:12px;color:#1570ef'>Open source</a></td></tr>")
